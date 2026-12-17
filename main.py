@@ -1,440 +1,446 @@
 #!/usr/bin/env python3
-"""Washout rotation bot for hourly Solana bars.
+"""Buy the washout, not the strength: an hourly Solana bot.
 
-The account stays in cash until a symbol has actually washed
-out, then buys the dip at near the maximum single-name size.
-Two entry tiers share that idea at different depths:
+Cash is the default position.  A symbol earns a seat only
+after it has fallen hard enough that hourly mean reversion
+has something to work with.  Two depths qualify:
 
-* deep:    down 3.5% over 8 bars, or 5% over 24 bars;
-* shallow: down 2.5% over 6 bars with the latest bar holding up.
+  deep     8-bar return at most -3.5%, or 24-bar at most -5%
+  shallow  6-bar return at most -2.5% and the newest bar
+           is no longer falling
 
-Each seat is 24.5% of equity, just under the 25% name cap, and
-the book may reach 99% invested so four full seats fit side by
-side.  Shallow entries stop once 60% of equity is invested,
-leaving room for a deep washout that shows up later.  Fresh
-candidates are ordered by bounce -- how far the last bar has
-turned up against the 6-bar slide -- with deep names first.
-When the book already holds four or more names, its
-least-washed profitable holding can be rotated out for a fresh
-deep candidate if the 24-bar gap between them exceeds 2%.
+Seats are sized at 24.5% of equity (the name cap is 25%).
+The book may be 99% invested, so four full seats coexist,
+but shallow entries pause once 60% is already invested --
+the remaining room is reserved for a deep washout.  At
+most six names are held.  When several names qualify on
+the same bar they are ordered by bounce: the latest bar's
+turn upward measured against the preceding 6-bar slide,
+deep qualifiers ahead of shallow ones.  A book holding
+four or more names may swap its least-washed profitable
+holding for a fresh deep qualifier when their 24-bar
+returns differ by more than two percentage points.
 
-Exits are mechanical and tier-specific: a take-profit, a
-stop-loss, a trailing stop armed by a small peak gain, and a
-time stop (26 bars deep, 21 shallow).  A name rests 4 bars
-after a winning exit and 6 after a losing one.  Inside a
-72-bar scoring window nothing new opens from bar 64 and the
-book is sold at bar 70; on longer replays trading resumes
-after bar 71.  If a quiet tape has produced fewer than 12
-orders by bar 34, a small probe buy keeps the trade count
-clear of the minimum-trade guardrail.
+Every position carries mechanical exits set by its tier:
+take-profit, stop-loss, a trailing stop that arms after a
+small peak gain, and a maximum holding period (26 bars
+deep, 21 shallow).  After an exit the name cools down for
+4 bars if the trade won, 6 if it lost.  In a 72-bar
+scoring window, entries stop at bar 64 and everything is
+sold at bar 70; longer replays resume trading after bar
+71.  A quiet tape that has sent fewer than 12 orders by
+bar 34 gets one small probe position so the trade count
+stays clear of the eight-trade guardrail.
 
-Only bars already received are used, so the bot is causal;
-it is deterministic, standard-library only, and speaks the
-agent-fun/bars-replay/v1 NDJSON protocol on stdin/stdout.
+The bot reads only bars it has already received, uses no
+clock and no randomness, and talks NDJSON
+(agent-fun/bars-replay/v1) over stdin/stdout.  Standard
+library only.
 """
 
 import json
 import sys
 
-# Entry thresholds: lookback returns for the two washout tiers.
-DEEP_8H = -0.035
-DEEP_24H = -0.050
-SHALLOW_6H = -0.025
-HISTORY_MIN = 8
+# How far a name must have fallen before it qualifies.
+DEEP_DROP_8 = -0.035
+DEEP_DROP_24 = -0.050
+SHALLOW_DROP_6 = -0.025
+MIN_HISTORY = 8
 
-# Sizing and book limits, as fractions of equity.
-SEAT = 0.245
-NAME_LIMIT = 0.245
-TOTAL_LIMIT = 0.99
-SHALLOW_LIMIT = 0.60
-MAX_NAMES = 6
-SMALLEST_BUY = 10.0
-MAX_ORDERS_PER_BAR = 16
+# Book construction, as fractions of equity.
+SEAT_FRACTION = 0.245
+NAME_CAP = 0.245
+BOOK_CAP = 0.99
+SHALLOW_BOOK_LIMIT = 0.60
+MAX_HOLDINGS = 6
+MIN_BUY_DOLLARS = 10.0
+ORDER_CAP = 16
 
-# Rotation of a stale holding for a fresh deep washout.
-ROTATE_MIN_HELD = 4
-ROTATE_GAP = 0.02
+# Swapping a stale holding for a fresh deep washout.
+SWAP_MIN_HOLDINGS = 4
+SWAP_GAP = 0.02
 
-# Bars a name rests after an exit, by outcome.
-REST_AFTER_WIN = 4
-REST_AFTER_LOSS = 6
+# Cooldown after an exit, split by outcome.
+COOLDOWN_WIN = 4
+COOLDOWN_LOSS = 6
 
-# Quiet-tape probe protecting the trade-count guardrail.
-PROBE_FROM_BAR = 34
-PROBE_ORDER_GOAL = 12
-PROBE_SIZE = 0.06
+# Guardrail probe on a quiet tape.
+PROBE_EARLIEST_BAR = 34
+PROBE_ORDER_TARGET = 12
+PROBE_FRACTION = 0.06
 
-# Endgame inside a 72-bar window, counted from the first
-# traded bar; trading resumes once the window has passed.
-ENDGAME_FROM = 64
-WINDOW_BARS = 72
-ENDGAME_SELL = 70
+# Endgame handling inside a 72-bar window.
+NO_ENTRY_FROM = 64
+WINDOW_LENGTH = 72
+LIQUIDATE_AT = 70
 
-# Exit rules per tier: "stop" is a magnitude (exit below
-# -stop), "arm" is the peak gain that switches the trailing
-# stop on, "hold" is the time stop in bars.
-EXITS = {
-    "deep": {"tp": 0.036, "stop": 0.040, "trail": 0.030,
+# Per-tier exits.  The stop is a magnitude; the trail arms
+# once the peak gain exceeds the arm level; the hold is a
+# time stop counted in bars since entry.
+TIER_EXITS = {
+    "deep": {"take": 0.036, "stop": 0.040, "trail": 0.030,
              "arm": 0.012, "hold": 26},
-    "shal": {"tp": 0.018, "stop": 0.030, "trail": 0.018,
+    "shal": {"take": 0.018, "stop": 0.030, "trail": 0.018,
              "arm": 0.010, "hold": 21},
 }
 
 
 class WashoutBot:
-    """All replay state: price history, book, per-name notes."""
+    """State for one replay: history, holdings, trade notes."""
 
     def __init__(self, hello):
-        self.price_scale = {}
-        self.qty_scale = {}
-        for entry in hello.get("symbols", []):
-            name = entry["symbol"]
-            self.price_scale[name] = int(entry.get("price_scale", 9))
-            self.qty_scale[name] = int(entry.get("qty_scale", 9))
-        self.names = sorted(self.price_scale)
+        self.price_digits = {}
+        self.qty_digits = {}
+        for spec in hello.get("symbols", []):
+            symbol = spec["symbol"]
+            self.price_digits[symbol] = int(spec.get("price_scale", 9))
+            self.qty_digits[symbol] = int(spec.get("qty_scale", 9))
+        self.symbols = sorted(self.price_digits)
         capital = hello.get("capital", {})
-        self.quote_scale = int(capital.get("quote_scale", 6))
-        self.warmup = int(hello.get("warmup_bars", 0) or 0)
+        self.quote_digits = int(capital.get("quote_scale", 6))
+        self.warmup_bars = int(hello.get("warmup_bars", 0) or 0)
 
-        self.closes = {name: [] for name in self.names}
-        self.qty = {name: 0 for name in self.names}
-        self.cost = {name: 0 for name in self.names}
-        self.cash = 0.0
-        self.equity = 0.0
-        self.notes = {}       # name -> entry bar/price/peak/tier
-        self.resting = {}     # name -> last bar still resting
-        self.sent = 0
-        self.counter = 0
+        self.history = {s: [] for s in self.symbols}
+        self.held_qty = {s: 0 for s in self.symbols}
+        self.paid = {s: 0 for s in self.symbols}
+        self.cash_dollars = 0.0
+        self.equity_dollars = 0.0
+        self.meta = {}        # symbol -> entry bar/price/peak/tier
+        self.cooldown = {}    # symbol -> last bar still cooling down
+        self.orders_sent = 0
+        self.order_seq = 0
 
-    # -- features ---------------------------------------------------
-    def features(self, name):
+    # -- market features --------------------------------------------
+    def snapshot(self, symbol):
         """Lookback returns and drawdowns, or None if too short."""
-        hist = self.closes[name]
-        count = len(hist)
-        if count < HISTORY_MIN:
+        closes = self.history[symbol]
+        if len(closes) < MIN_HISTORY:
             return None
-        last = hist[-1]
+        latest = closes[-1]
 
-        def change(span):
-            base = hist[-1 - span] if count > span else hist[0]
-            return last / base - 1.0
+        def ret(span):
+            base = closes[-1 - span] if len(closes) > span else closes[0]
+            return latest / base - 1.0
 
-        def drawdown(span):
-            return last / max(hist[-span:]) - 1.0
+        def off_high(span):
+            return latest / max(closes[-span:]) - 1.0
 
         return {
-            "px": last,
-            "r1": change(1),
-            "r6": change(6),
-            "r8": change(8),
-            "r24": change(24),
-            "dd8": drawdown(8),
-            "dd24": drawdown(24),
+            "px": latest,
+            "r1": ret(1),
+            "r6": ret(6),
+            "r8": ret(8),
+            "r24": ret(24),
+            "dd8": off_high(8),
+            "dd24": off_high(24),
         }
 
     @staticmethod
-    def is_deep(feat):
-        return feat["r8"] <= DEEP_8H or feat["r24"] <= DEEP_24H
+    def qualifies_deep(snap):
+        return snap["r8"] <= DEEP_DROP_8 or snap["r24"] <= DEEP_DROP_24
 
     @staticmethod
-    def is_shallow(feat):
-        # The dip counts only once the latest bar stops
-        # falling; catching a name mid-slide is the deep
-        # tier's job, not the shallow one's.
-        return feat["r6"] <= SHALLOW_6H and feat["r1"] >= 0.0
+    def qualifies_shallow(snap):
+        # A shallow dip counts only once the newest bar has
+        # stopped falling; mid-slide catches belong to deep.
+        return snap["r6"] <= SHALLOW_DROP_6 and snap["r1"] >= 0.0
 
-    # -- book helpers -------------------------------------------------
-    def holding_value(self, name):
-        hist = self.closes[name]
-        if not hist or self.qty[name] <= 0:
+    # -- holdings -----------------------------------------------------
+    def position_value(self, symbol):
+        closes = self.history[symbol]
+        if not closes or self.held_qty[symbol] <= 0:
             return 0.0
-        units = self.qty[name] / (10 ** self.qty_scale[name])
-        return units * hist[-1]
+        coins = self.held_qty[symbol] / (10 ** self.qty_digits[symbol])
+        return coins * closes[-1]
 
-    def gain(self, name):
-        if self.cost[name] <= 0:
+    def unrealised(self, symbol):
+        if self.paid[symbol] <= 0:
             return 0.0
-        paid = self.cost[name] / (10 ** self.quote_scale)
-        return self.holding_value(name) / paid - 1.0
+        cost_dollars = self.paid[symbol] / (10 ** self.quote_digits)
+        return self.position_value(symbol) / cost_dollars - 1.0
 
-    def held_names(self):
-        return [name for name in self.names if self.qty[name] > 0]
+    def holdings(self):
+        return [s for s in self.symbols if self.held_qty[s] > 0]
 
-    # -- orders -------------------------------------------------------
-    def sell_order(self, orders, name):
-        self.counter += 1
+    # -- order construction -------------------------------------------
+    def add_sell(self, orders, symbol):
+        self.order_seq += 1
         orders.append({
             "side": "sell",
-            "client_id": "w%d-%s" % (self.counter, name),
-            "symbol": name,
-            "qty": str(self.qty[name]),
+            "client_id": "w%d-%s" % (self.order_seq, symbol),
+            "symbol": symbol,
+            "qty": str(self.held_qty[symbol]),
             "max_slippage_bps": 10000,
         })
 
-    def buy_order(self, orders, name, dollars):
-        units = int(dollars * (10 ** self.quote_scale))
+    def add_buy(self, orders, symbol, dollars):
+        units = int(dollars * (10 ** self.quote_digits))
         if units <= 0:
             return False
-        self.counter += 1
+        self.order_seq += 1
         orders.append({
             "side": "buy",
-            "client_id": "w%d-%s" % (self.counter, name),
-            "symbol": name,
+            "client_id": "w%d-%s" % (self.order_seq, symbol),
+            "symbol": symbol,
             "notional_quote_units": str(units),
             "max_slippage_bps": 10000,
         })
         return True
 
-    def remember_entry(self, name, bar, price, tier):
-        self.notes[name] = {
+    def note_entry(self, symbol, bar, price, tier):
+        self.meta[symbol] = {
             "bar": bar,
             "px": price,
             "peak": price,
             "tier": tier,
         }
 
-    # -- one bar ------------------------------------------------------
+    # -- per-bar driver -------------------------------------------------
     def on_batch(self, batch):
         seq = int(batch.get("seq", 0))
-        self._absorb_bars(batch)
-        self._absorb_account(batch)
+        self._ingest_bars(batch)
+        self._ingest_account(batch)
 
-        bar = seq - self.warmup
+        bar = seq - self.warmup_bars
         orders = []
-        if bar < 0 or self.equity <= 0:
+        if bar < 0 or self.equity_dollars <= 0:
             return {"type": "reply", "seq": seq, "orders": orders}
 
-        # Forget names that left the book, with a one-bar
-        # grace so a rejected sell does not lose its state.
-        for name in list(self.notes):
-            if self.qty[name] <= 0 and self.notes[name]["bar"] < bar:
-                del self.notes[name]
+        # Drop notes for names no longer held, allowing one
+        # bar of grace in case a sell was rejected.
+        for symbol in list(self.meta):
+            if self.held_qty[symbol] <= 0 and self.meta[symbol]["bar"] < bar:
+                del self.meta[symbol]
 
-        feats = {}
-        for name in self.names:
-            feat = self.features(name)
-            if feat is not None:
-                feats[name] = feat
+        snaps = {}
+        for symbol in self.symbols:
+            snap = self.snapshot(symbol)
+            if snap is not None:
+                snaps[symbol] = snap
 
-        selling = set()
-        self._run_exits(bar, feats, orders, selling)
-        self._run_endgame(bar, feats, orders, selling)
-        self._run_rotation(bar, feats, orders, selling)
-        self._run_entries(bar, feats, orders, selling)
+        leaving = set()
+        self._exits(bar, snaps, orders, leaving)
+        self._liquidate(bar, snaps, orders, leaving)
+        self._swap(bar, snaps, orders, leaving)
+        self._entries(bar, snaps, orders, leaving)
 
-        self.sent += len(orders)
+        self.orders_sent += len(orders)
         return {"type": "reply", "seq": seq,
-                "orders": orders[:MAX_ORDERS_PER_BAR]}
+                "orders": orders[:ORDER_CAP]}
 
-    def _absorb_bars(self, batch):
-        for entry in sorted(batch.get("bars", []),
-                            key=lambda item: item["symbol"]):
-            name = entry["symbol"]
-            if name not in self.closes:
+    def _ingest_bars(self, batch):
+        for bar_row in sorted(batch.get("bars", []),
+                              key=lambda row: row["symbol"]):
+            symbol = bar_row["symbol"]
+            if symbol not in self.history:
                 continue
-            raw = int(entry["c"])
-            if raw > 0:
-                scale = 10 ** self.price_scale[name]
-                self.closes[name].append(raw / scale)
-            elif self.closes[name]:
-                # A missing or zero close is a data gap, not
-                # a price: repeat the last real close rather
-                # than poisoning every lookback return.
-                self.closes[name].append(self.closes[name][-1])
+            raw_close = int(bar_row["c"])
+            if raw_close > 0:
+                divisor = 10 ** self.price_digits[symbol]
+                self.history[symbol].append(raw_close / divisor)
+            elif self.history[symbol]:
+                # A zero close is a gap in the feed, not a
+                # price; carrying the last close forward
+                # keeps lookback returns meaningful.
+                self.history[symbol].append(self.history[symbol][-1])
         for fill in batch.get("fills", []):
             if fill.get("reason") == "warmup":
-                # Bars up to fill_bar were history only.
-                self.warmup = max(
-                    self.warmup,
+                # Everything up to fill_bar was history only.
+                self.warmup_bars = max(
+                    self.warmup_bars,
                     int(fill.get("fill_bar", batch.get("seq", 0))) + 1)
 
-    def _absorb_account(self, batch):
+    def _ingest_account(self, batch):
         account = batch.get("account", {})
-        scale = 10 ** self.quote_scale
-        self.cash = int(account.get("cash_quote_units", 0)) / scale
-        self.equity = int(account.get("equity_quote_units", 0)) / scale
-        present = set()
-        for pos in account.get("positions", []):
-            name = pos["symbol"]
-            if name in self.qty:
-                present.add(name)
-                self.qty[name] = int(pos.get("qty", 0))
-                self.cost[name] = int(pos.get("cost_quote_units", 0))
-        for name in self.names:
-            if name not in present:
-                self.qty[name] = 0
-                self.cost[name] = 0
+        divisor = 10 ** self.quote_digits
+        self.cash_dollars = int(account.get("cash_quote_units", 0)) / divisor
+        self.equity_dollars = (
+            int(account.get("equity_quote_units", 0)) / divisor)
+        reported = set()
+        for position in account.get("positions", []):
+            symbol = position["symbol"]
+            if symbol in self.held_qty:
+                reported.add(symbol)
+                self.held_qty[symbol] = int(position.get("qty", 0))
+                self.paid[symbol] = int(position.get("cost_quote_units", 0))
+        for symbol in self.symbols:
+            if symbol not in reported:
+                self.held_qty[symbol] = 0
+                self.paid[symbol] = 0
 
-    def _run_exits(self, bar, feats, orders, selling):
-        # Exits first, in sorted name order for determinism.
-        for name in self.held_names():
-            feat = feats.get(name)
-            if feat is None:
+    def _exits(self, bar, snaps, orders, leaving):
+        # Sorted symbol order keeps two runs byte-identical.
+        for symbol in self.holdings():
+            snap = snaps.get(symbol)
+            if snap is None:
                 continue
-            note = self.notes.get(name)
+            note = self.meta.get(symbol)
             if note is None:
-                note = {"bar": bar, "px": feat["px"],
-                        "peak": feat["px"], "tier": "deep"}
-                self.notes[name] = note
-            note["peak"] = max(note["peak"], feat["px"])
-            rules = EXITS[note["tier"]]
-            gain = self.gain(name)
+                note = {"bar": bar, "px": snap["px"],
+                        "peak": snap["px"], "tier": "deep"}
+                self.meta[symbol] = note
+            note["peak"] = max(note["peak"], snap["px"])
+            rules = TIER_EXITS[note["tier"]]
+            gain = self.unrealised(symbol)
             peak_gain = (note["peak"] / note["px"] - 1.0
                          if note["px"] > 0 else 0.0)
-            trailed = (
-                feat["px"] < note["peak"] * (1.0 - rules["trail"])
+            trail_hit = (
+                snap["px"] < note["peak"] * (1.0 - rules["trail"])
                 and peak_gain > rules["arm"])
             if (gain < -rules["stop"]
-                    or gain > rules["tp"]
-                    or trailed
+                    or gain > rules["take"]
+                    or trail_hit
                     or bar - note["bar"] >= rules["hold"]):
-                self.sell_order(orders, name)
-                selling.add(name)
-                rest = REST_AFTER_WIN if gain > 0 else REST_AFTER_LOSS
-                self.resting[name] = bar + rest
+                self.add_sell(orders, symbol)
+                leaving.add(symbol)
+                rest = COOLDOWN_WIN if gain > 0 else COOLDOWN_LOSS
+                self.cooldown[symbol] = bar + rest
 
-    def _run_endgame(self, bar, feats, orders, selling):
-        # Two bars before a 72-bar window ends, sell what is
-        # left rather than carrying it into final liquidation.
-        if bar != ENDGAME_SELL:
+    def _liquidate(self, bar, snaps, orders, leaving):
+        # Two bars before a 72-bar window ends, sell the
+        # whole book instead of riding into final settlement.
+        if bar != LIQUIDATE_AT:
             return
-        for name in self.held_names():
-            if name not in selling and name in feats:
-                self.sell_order(orders, name)
-                selling.add(name)
-                self.resting[name] = bar + REST_AFTER_WIN
+        for symbol in self.holdings():
+            if symbol not in leaving and symbol in snaps:
+                self.add_sell(orders, symbol)
+                leaving.add(symbol)
+                self.cooldown[symbol] = bar + COOLDOWN_WIN
 
-    def _run_rotation(self, bar, feats, orders, selling):
-        # Make room for a fresh deep washout by selling the
-        # least-washed holding that is still in profit.
-        still_held = [n for n in self.held_names() if n not in selling]
+    def _swap(self, bar, snaps, orders, leaving):
+        # Free a seat for a fresh deep washout by selling
+        # the least-washed holding that is still profitable.
+        still_held = [s for s in self.holdings() if s not in leaving]
         fresh_deep = [
-            name for name in self.names
-            if name in feats and self.qty[name] <= 0
-            and name not in selling
-            and bar > self.resting.get(name, -1)
-            and self.is_deep(feats[name])
+            symbol for symbol in self.symbols
+            if symbol in snaps and self.held_qty[symbol] <= 0
+            and symbol not in leaving
+            and bar > self.cooldown.get(symbol, -1)
+            and self.qualifies_deep(snaps[symbol])
         ]
-        if not fresh_deep or len(still_held) < ROTATE_MIN_HELD:
+        if not fresh_deep or len(still_held) < SWAP_MIN_HOLDINGS:
             return
 
-        def r24(name):
-            return feats[name]["r24"] if name in feats else -9.0
+        def r24(symbol):
+            return snaps[symbol]["r24"] if symbol in snaps else -9.0
 
-        stale = sorted(still_held, key=lambda n: (-r24(n), n))[0]
-        deepest = min(feats[name]["r24"] for name in fresh_deep)
-        if self.gain(stale) > 0 and r24(stale) > deepest + ROTATE_GAP:
-            self.sell_order(orders, stale)
-            selling.add(stale)
-            self.resting[stale] = bar + REST_AFTER_WIN
+        stale = sorted(still_held, key=lambda s: (-r24(s), s))[0]
+        deepest = min(snaps[s]["r24"] for s in fresh_deep)
+        if self.unrealised(stale) > 0 and r24(stale) > deepest + SWAP_GAP:
+            self.add_sell(orders, stale)
+            leaving.add(stale)
+            self.cooldown[stale] = bar + COOLDOWN_WIN
 
-    def _run_entries(self, bar, feats, orders, selling):
-        # Rank by bounce: how far the latest bar has turned
-        # up from the 6-bar slide, deep tier first.  In the
-        # last bars of a 72-bar window nothing fresh opens.
-        endgame = ENDGAME_FROM <= bar < WINDOW_BARS
-        candidates = []
-        for name in self.names:
-            if (endgame or self.qty[name] > 0 or name in selling
-                    or bar <= self.resting.get(name, -1)
-                    or name not in feats):
+    def _entries(self, bar, snaps, orders, leaving):
+        # Order qualifiers by bounce -- the newest bar's
+        # turn against the 6-bar slide -- deep tier first.
+        # Nothing fresh opens in a 72-bar window's endgame.
+        in_endgame = NO_ENTRY_FROM <= bar < WINDOW_LENGTH
+        queue = []
+        for symbol in self.symbols:
+            if (in_endgame or self.held_qty[symbol] > 0
+                    or symbol in leaving
+                    or bar <= self.cooldown.get(symbol, -1)
+                    or symbol not in snaps):
                 continue
-            feat = feats[name]
-            if self.is_deep(feat):
+            snap = snaps[symbol]
+            if self.qualifies_deep(snap):
                 tier = "deep"
-            elif self.is_shallow(feat):
+            elif self.qualifies_shallow(snap):
                 tier = "shal"
             else:
                 continue
-            bounce = -(feat["r1"] - feat["r6"])
+            bounce = -(snap["r1"] - snap["r6"])
             if tier != "deep":
                 bounce += 1.0
-            candidates.append((bounce, name, tier))
-        candidates.sort(key=lambda item: (item[0], item[1]))
+            queue.append((bounce, symbol, tier))
+        queue.sort(key=lambda item: (item[0], item[1]))
 
-        budget = self.cash * 0.995
-        # Pre-buy book value on purpose: shallow buys in
-        # this same reply cannot eat the reserve that is
-        # kept back for deep names.
-        invested = sum(self.holding_value(n) for n in self.held_names()
-                       if n not in selling)
-        room = TOTAL_LIMIT * self.equity - invested
-        open_count = len([n for n in self.held_names()
-                          if n not in selling])
-        bought = set()
+        spendable = self.cash_dollars * 0.995
+        # Invested is measured before this bar's buys, so
+        # shallow seats taken now cannot consume the room
+        # reserved for a later deep washout.
+        invested = sum(self.position_value(s) for s in self.holdings()
+                       if s not in leaving)
+        headroom = BOOK_CAP * self.equity_dollars - invested
+        open_count = len([s for s in self.holdings()
+                          if s not in leaving])
+        bought_now = set()
 
-        for _key, name, tier in candidates:
-            if open_count >= MAX_NAMES:
+        for _bounce, symbol, tier in queue:
+            if open_count >= MAX_HOLDINGS:
                 break
-            if tier == "shal" and invested > SHALLOW_LIMIT * self.equity:
+            if tier == "shal" and invested > SHALLOW_BOOK_LIMIT * self.equity_dollars:
                 continue
-            dollars = min(SEAT * self.equity, budget, room,
-                          NAME_LIMIT * self.equity)
-            if dollars < SMALLEST_BUY:
+            dollars = min(SEAT_FRACTION * self.equity_dollars,
+                          spendable, headroom,
+                          NAME_CAP * self.equity_dollars)
+            if dollars < MIN_BUY_DOLLARS:
                 continue
-            if self.buy_order(orders, name, dollars):
-                bought.add(name)
-                budget -= dollars
-                room -= dollars
+            if self.add_buy(orders, symbol, dollars):
+                bought_now.add(symbol)
+                spendable -= dollars
+                headroom -= dollars
                 open_count += 1
-                self.remember_entry(name, bar, feats[name]["px"], tier)
+                self.note_entry(symbol, bar, snaps[symbol]["px"], tier)
 
-        self._run_probe(bar, feats, orders, selling, bought,
-                        budget, room, open_count)
+        self._probe(bar, snaps, orders, leaving, bought_now,
+                    spendable, headroom, open_count)
 
-    def _run_probe(self, bar, feats, orders, selling, bought,
-                   budget, room, open_count):
-        # On a quiet tape, probe the most washed-out name
-        # with a small deep-tier buy so the trade count
-        # clears the guardrail even if no washout triggers.
-        if not (bar >= PROBE_FROM_BAR
-                and self.sent + len(orders) < PROBE_ORDER_GOAL
+    def _probe(self, bar, snaps, orders, leaving, bought_now,
+               spendable, headroom, open_count):
+        # Quiet tape: take a small deep-tier position in
+        # the most washed-out name so the trade count
+        # clears the guardrail even without a qualifier.
+        if not (bar >= PROBE_EARLIEST_BAR
+                and self.orders_sent + len(orders) < PROBE_ORDER_TARGET
                 and bar % 4 == 0
-                and open_count < MAX_NAMES):
+                and open_count < MAX_HOLDINGS):
             return
-        pool = [name for name in self.names
-                if name in feats and self.qty[name] <= 0
-                and name not in selling and name not in bought
-                and bar > self.resting.get(name, -1)]
+        pool = [symbol for symbol in self.symbols
+                if symbol in snaps and self.held_qty[symbol] <= 0
+                and symbol not in leaving and symbol not in bought_now
+                and bar > self.cooldown.get(symbol, -1)]
         if not pool:
             return
         pick = sorted(
             pool,
-            key=lambda n: (min(feats[n]["dd8"], feats[n]["dd24"]), n))[0]
-        dollars = min(PROBE_SIZE * self.equity, budget, room,
-                      NAME_LIMIT * self.equity)
-        if dollars >= SMALLEST_BUY and self.buy_order(
+            key=lambda s: (min(snaps[s]["dd8"], snaps[s]["dd24"]), s))[0]
+        dollars = min(PROBE_FRACTION * self.equity_dollars,
+                      spendable, headroom,
+                      NAME_CAP * self.equity_dollars)
+        if dollars >= MIN_BUY_DOLLARS and self.add_buy(
                 orders, pick, dollars):
-            self.remember_entry(pick, bar, feats[pick]["px"], "deep")
+            self.note_entry(pick, bar, snaps[pick]["px"], "deep")
 
 
-# The replay harness and local tests import the bot as Bot.
+# Local replay tools import the bot under the name Bot.
 Bot = WashoutBot
 
 
-def main():
+def serve():
     bot = None
-    out = sys.stdout
-    for line in sys.stdin:
-        line = line.strip()
+    stdout = sys.stdout
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
         if not line:
             continue
         try:
-            msg = json.loads(line)
+            message = json.loads(line)
         except ValueError:
             continue
-        kind = msg.get("type")
+        kind = message.get("type")
         if kind == "hello":
-            bot = WashoutBot(msg)
+            bot = WashoutBot(message)
         elif kind == "batch":
             if bot is None:
                 bot = WashoutBot({"symbols": []})
-            reply = bot.on_batch(msg)
-            out.write(json.dumps(reply, separators=(",", ":")) + "\n")
-            out.flush()
+            reply = bot.on_batch(message)
+            stdout.write(json.dumps(reply, separators=(",", ":")) + "\n")
+            stdout.flush()
         elif kind == "done":
             break
 
 
 if __name__ == "__main__":
-    main()
+    serve()
