@@ -24,7 +24,14 @@ returns differ by more than two percentage points.
 Every position carries mechanical exits set by its tier:
 take-profit, stop-loss, a trailing stop that arms after a
 small peak gain, and a maximum holding period (26 bars
-deep, 21 shallow).  After an exit the name cools down for
+deep, 21 shallow).  The take-profit target decays with the
+age of the seat: from bar 16 of a position's life it eases
+by 4 basis points per extra bar, floored at +1.2%, so a
+stale winner is banked instead of round-tripping back to
+its entry while it waits for a target the tape has already
+shown it cannot reach.  Young seats keep the full tier
+target, because a fresh washout bounce needs room to run.
+After an exit the name cools down for
 4 bars if the trade won, 6 if it lost.  In a 72-bar
 scoring window, entries stop at bar 64 and everything is
 sold at bar 70; longer replays resume trading after bar
@@ -59,6 +66,16 @@ ORDER_CAP = 16
 # Swapping a stale holding for a fresh deep washout.
 SWAP_MIN_HOLDINGS = 4
 SWAP_GAP = 0.02
+
+# Aged-position decaying take-profit: once a seat is
+# DECAY_START bars old, its take-profit target eases by
+# DECAY_PER_BAR for each further bar, never below
+# DECAY_FLOOR.  Banking a smaller, older win beats
+# watching it round-trip while the seat blocks a fresher
+# washout from taking its place in the book.
+DECAY_START = 16
+DECAY_PER_BAR = 0.0004
+DECAY_FLOOR = 0.012
 
 # Cooldown after an exit, split by outcome.
 COOLDOWN_WIN = 4
@@ -287,10 +304,18 @@ class WashoutBot:
             trail_hit = (
                 snap["px"] < note["peak"] * (1.0 - rules["trail"])
                 and peak_gain > rules["arm"])
+            # The take-profit target decays once the seat is
+            # old: each bar past DECAY_START lowers the bar
+            # for banking the win, down to the DECAY_FLOOR.
+            held = bar - note["bar"]
+            take = rules["take"]
+            if held >= DECAY_START:
+                take = max(DECAY_FLOOR,
+                           take - DECAY_PER_BAR * (held - DECAY_START))
             if (gain < -rules["stop"]
-                    or gain > rules["take"]
+                    or gain > take
                     or trail_hit
-                    or bar - note["bar"] >= rules["hold"]):
+                    or held >= rules["hold"]):
                 self.add_sell(orders, symbol)
                 leaving.add(symbol)
                 rest = COOLDOWN_WIN if gain > 0 else COOLDOWN_LOSS

@@ -11,7 +11,9 @@ the second entry in this repository: the first version bought confirmed
 strength and lost money on the development window, because hourly
 strength mean-reverts on this tape. This version does the opposite — it
 sits in cash until a name has actually washed out, then buys the dip at
-near the maximum single-name size.
+near the maximum single-name size. The third entry adds one change on
+top of the washout book: an aged-position decaying take-profit, so
+stale winners are banked instead of round-tripping (see Exits).
 
 ## Strategy
 
@@ -29,8 +31,13 @@ near the maximum single-name size.
 - **Exits** are mechanical and tier-specific: deep takes profit at
   +3.6%, stops at -4.0%, trails 3.0% once the peak gain passes +1.2%,
   and times out after 26 bars; shallow takes profit at +1.8%, stops at
-  -3.0%, trails 1.8% armed at +1.0%, and times out after 21 bars. A
-  name rests 4 bars after a winning exit, 6 after a losing one.
+  -3.0%, trails 1.8% armed at +1.0%, and times out after 21 bars. The
+  take-profit target decays with the age of the seat: from bar 16 of a
+  position's life it eases by 4 basis points per extra bar, floored at
+  +1.2%, banking stale winners that would otherwise round-trip while
+  waiting for a target the tape cannot reach. Young seats keep the
+  full tier target so a fresh bounce has room to run. A name rests 4
+  bars after a winning exit, 6 after a losing one.
 - **Endgame.** Inside a 72-bar window nothing new opens from bar 64 and
   the book is sold at bar 70 rather than carried into final
   liquidation; on longer replays trading resumes after bar 71.
