@@ -13,7 +13,11 @@ strength mean-reverts on this tape. This version does the opposite — it
 sits in cash until a name has actually washed out, then buys the dip at
 near the maximum single-name size. The third entry adds one change on
 top of the washout book: an aged-position decaying take-profit, so
-stale winners are banked instead of round-tripping (see Exits).
+stale winners are banked instead of round-tripping (see Exits). The
+fourth entry covers the washout book's blind spot — slow-bleed tape
+where nothing falls hard enough to qualify and cash sits idle — with
+an idle-cash anchor sleeve in the calmest names (see Anchor sleeve),
+and flattens the endgame book one bar earlier.
 
 ## Strategy
 
@@ -38,9 +42,19 @@ stale winners are banked instead of round-tripping (see Exits).
   waiting for a target the tape cannot reach. Young seats keep the
   full tier target so a fresh bounce has room to run. A name rests 4
   bars after a winning exit, 6 after a losing one.
+- **Anchor sleeve.** Only when the core book is nearly empty (at most
+  15% of equity invested after the core entries) may the sleeve buy
+  up to two of the three lowest-volatility names — ranked by the
+  standard deviation of their last 24 hourly returns — on a mild dip
+  (down 1% over 6 bars, latest bar no longer falling), at the same
+  full seat size. Anchor seats bank fast: take profit at +1.0%, stop
+  at -1.8%, trail 1.0% armed at +0.5%, time out after 10 bars. The
+  sleeve never competes with a washout seat for room; it only puts
+  otherwise idle cash to work while the book waits for a washout.
 - **Endgame.** Inside a 72-bar window nothing new opens from bar 64 and
-  the book is sold at bar 70 rather than carried into final
-  liquidation; on longer replays trading resumes after bar 71.
+  the book is sold at bar 69, one bar earlier than before, rather
+  than riding the final bars into liquidation; on longer replays
+  trading resumes after bar 71.
 - **Guardrail probe.** If a quiet tape has produced fewer than 12
   orders by bar 34, the bot probes the most washed-out name with a 6%
   seat, keeping the trade count clear of the 8-trade minimum.

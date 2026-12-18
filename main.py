@@ -34,10 +34,28 @@ target, because a fresh washout bounce needs room to run.
 After an exit the name cools down for
 4 bars if the trade won, 6 if it lost.  In a 72-bar
 scoring window, entries stop at bar 64 and everything is
-sold at bar 70; longer replays resume trading after bar
+sold at bar 69, one bar earlier than before, so the book
+is flat before the final bars rather than riding them
+into settlement; longer replays resume trading after bar
 71.  A quiet tape that has sent fewer than 12 orders by
 bar 34 gets one small probe position so the trade count
 stays clear of the eight-trade guardrail.
+
+The washout book has one blind spot: a slow bleed, where
+prices sag a fraction of a percent an hour and nothing
+ever falls hard enough to qualify, leaving the book in
+cash for dozens of bars.  An idle-cash anchor sleeve
+covers that tape.  Only when the core book is nearly
+empty -- at most 15% of equity invested after the core
+entries -- it buys up to two of the three lowest-volatility
+names (ranked by the standard deviation of their last
+24 hourly returns) on a mild dip, down 1% over 6 bars
+with the newest bar no longer falling, at the same full
+seat size.  Anchor seats bank fast: take profit at
++1.0%, stop at -1.8%, a 1.0% trail armed at +0.5%, and
+a 10-bar time stop.  The sleeve never competes with a
+washout seat for room; it only puts otherwise idle cash
+to work in the calm names while the book waits.
 
 The bot reads only bars it has already received, uses no
 clock and no randomness, and talks NDJSON
@@ -46,6 +64,7 @@ library only.
 """
 
 import json
+import math
 import sys
 
 # How far a name must have fallen before it qualifies.
@@ -86,10 +105,23 @@ PROBE_EARLIEST_BAR = 34
 PROBE_ORDER_TARGET = 12
 PROBE_FRACTION = 0.06
 
-# Endgame handling inside a 72-bar window.
+# Endgame handling inside a 72-bar window.  The book is
+# flattened at bar 69, three bars before the window ends,
+# instead of riding the last bars into settlement.
 NO_ENTRY_FROM = 64
 WINDOW_LENGTH = 72
-LIQUIDATE_AT = 70
+LIQUIDATE_AT = 69
+
+# Idle-cash anchor sleeve: when the core washout book is
+# nearly empty, the calmest names may be bought on a mild
+# dip so slow-bleed tape does not leave the book in cash.
+# It only ever spends room the core book is not using.
+ANCHOR_MAX_INVESTED = 0.15
+ANCHOR_DROP_6 = -0.010
+ANCHOR_NAMES = 3
+ANCHOR_MAX_NEW = 2
+ANCHOR_EARLIEST_BAR = 10
+ANCHOR_VOL_BARS = 24
 
 # Per-tier exits.  The stop is a magnitude; the trail arms
 # once the peak gain exceeds the arm level; the hold is a
@@ -99,6 +131,10 @@ TIER_EXITS = {
              "arm": 0.012, "hold": 26},
     "shal": {"take": 0.018, "stop": 0.030, "trail": 0.018,
              "arm": 0.010, "hold": 21},
+    # Anchor seats are calm-name rent, not a washout
+    # bounce: bank a small gain quickly and leave.
+    "anchor": {"take": 0.010, "stop": 0.018, "trail": 0.010,
+               "arm": 0.005, "hold": 10},
 }
 
 
@@ -142,6 +178,20 @@ class WashoutBot:
         def off_high(span):
             return latest / max(closes[-span:]) - 1.0
 
+        # Hourly volatility over the recent window, used
+        # to rank the calm names for the anchor sleeve.
+        recent = closes[-(ANCHOR_VOL_BARS + 1):]
+        log_rets = [math.log(recent[i] / recent[i - 1])
+                    for i in range(1, len(recent))
+                    if recent[i] > 0 and recent[i - 1] > 0]
+        if len(log_rets) > 4:
+            mean = sum(log_rets) / len(log_rets)
+            sigma = math.sqrt(
+                sum((r - mean) ** 2 for r in log_rets)
+                / len(log_rets))
+        else:
+            sigma = 9.0
+
         return {
             "px": latest,
             "r1": ret(1),
@@ -150,6 +200,7 @@ class WashoutBot:
             "r24": ret(24),
             "dd8": off_high(8),
             "dd24": off_high(24),
+            "sigma": sigma,
         }
 
     @staticmethod
@@ -322,7 +373,7 @@ class WashoutBot:
                 self.cooldown[symbol] = bar + rest
 
     def _liquidate(self, bar, snaps, orders, leaving):
-        # Two bars before a 72-bar window ends, sell the
+        # Three bars before a 72-bar window ends, sell the
         # whole book instead of riding into final settlement.
         if bar != LIQUIDATE_AT:
             return
@@ -409,8 +460,66 @@ class WashoutBot:
                 open_count += 1
                 self.note_entry(symbol, bar, snaps[symbol]["px"], tier)
 
+        spendable, headroom, open_count = self._anchor(
+            bar, snaps, orders, leaving, bought_now,
+            spendable, headroom, open_count, invested)
+
         self._probe(bar, snaps, orders, leaving, bought_now,
                     spendable, headroom, open_count)
+
+    def _anchor(self, bar, snaps, orders, leaving, bought_now,
+                spendable, headroom, open_count, invested):
+        # Idle-cash anchor sleeve.  The core washout book
+        # goes first; only if it is still nearly empty may
+        # the calmest names be bought on a mild dip.  This
+        # covers slow-bleed tape where nothing washes out
+        # hard enough to qualify and cash would otherwise
+        # sit idle for dozens of bars.
+        if bar < ANCHOR_EARLIEST_BAR:
+            return spendable, headroom, open_count
+        if NO_ENTRY_FROM <= bar < WINDOW_LENGTH:
+            return spendable, headroom, open_count
+        bought_dollars = sum(
+            int(o["notional_quote_units"]) / (10 ** self.quote_digits)
+            for o in orders if o["side"] == "buy")
+        if invested + bought_dollars > (
+                ANCHOR_MAX_INVESTED * self.equity_dollars):
+            return spendable, headroom, open_count
+
+        calm = sorted(snaps, key=lambda s: (snaps[s]["sigma"], s))
+        calm = calm[:ANCHOR_NAMES]
+        candidates = []
+        for symbol in calm:
+            if (self.held_qty[symbol] > 0
+                    or symbol in leaving
+                    or symbol in bought_now
+                    or bar <= self.cooldown.get(symbol, -1)):
+                continue
+            snap = snaps[symbol]
+            # A mild dip that has stopped falling: rent
+            # the calm name, do not catch a slide.
+            if snap["r6"] <= ANCHOR_DROP_6 and snap["r1"] >= 0.0:
+                candidates.append((snap["r6"], symbol))
+        candidates.sort()
+
+        added = 0
+        for _r6, symbol in candidates:
+            if open_count >= MAX_HOLDINGS or added >= ANCHOR_MAX_NEW:
+                break
+            dollars = min(SEAT_FRACTION * self.equity_dollars,
+                          spendable, headroom,
+                          NAME_CAP * self.equity_dollars)
+            if dollars < MIN_BUY_DOLLARS:
+                continue
+            if self.add_buy(orders, symbol, dollars):
+                bought_now.add(symbol)
+                spendable -= dollars
+                headroom -= dollars
+                open_count += 1
+                added += 1
+                self.note_entry(symbol, bar,
+                                snaps[symbol]["px"], "anchor")
+        return spendable, headroom, open_count
 
     def _probe(self, bar, snaps, orders, leaving, bought_now,
                spendable, headroom, open_count):
