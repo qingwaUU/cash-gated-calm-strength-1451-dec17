@@ -1,74 +1,75 @@
 #!/usr/bin/env python3
-"""Buy the washout, not the strength: an hourly Solana bot.
+"""Buy the washout early, harvest it early: an hourly Solana bot.
 
 Cash is the default position.  A symbol earns a seat only
 after it has fallen hard enough that hourly mean reversion
 has something to work with.  Two depths qualify:
 
-  deep     8-bar return at most -3.5%, or 24-bar at most -5%
-  shallow  6-bar return at most -2.5% and the newest bar
+  deep     8-bar return at most -3.4%, or 24-bar at most -5%
+  shallow  6-bar return at most -2.8% and the newest bar
            is no longer falling
 
 Seats are sized at 24.7% of equity (the name cap is 25%;
-the small buffer absorbs fill drift without leaving the
-last slice of every seat in cash).
-The book may be 99% invested, so four full seats coexist,
-but shallow entries pause once 60% is already invested --
-the remaining room is reserved for a deep washout.  At
-most six names are held.  When several names qualify on
-the same bar they are ordered by bounce: the latest bar's
-turn upward measured against the preceding 6-bar slide,
-deep qualifiers ahead of shallow ones.  A book holding
-four or more names may swap its least-washed profitable
-holding for a fresh deep qualifier when their 24-bar
-returns differ by more than two percentage points.
+the small buffer absorbs fill drift).  The book may be 99%
+invested, so four full seats coexist, but shallow entries
+pause once 60% is already invested -- the remaining room
+is reserved for a deep washout.  At most seven names are
+held.  Qualifiers on the same bar are ordered by bounce:
+the latest bar's turn upward against the preceding 6-bar
+slide, deep qualifiers ahead of shallow ones.  A book
+holding three or more names may swap its least-washed
+profitable holding for a fresh deep qualifier when their
+24-bar returns differ by more than two percentage points;
+rotation starts earlier than it used to, because a stale
+seat is the scarcest resource in a 72-bar window.
 
 Every position carries mechanical exits set by its tier:
 take-profit, stop-loss, a trailing stop that arms after a
 small peak gain, and a maximum holding period (26 bars
 deep, 21 shallow).  The take-profit target decays with the
-age of the seat: from bar 16 of a position's life it eases
+age of the seat: from bar 18 of a position's life it eases
 by 4 basis points per extra bar, floored at +1.2%, so a
-stale winner is banked instead of round-tripping back to
-its entry while it waits for a target the tape has already
-shown it cannot reach.  Young seats keep the full tier
-target, because a fresh washout bounce needs room to run.
-A breakeven lock guards the other round-trip: once a
-seat's peak gain has passed +1.5%, if the gain falls back
-to +0.2% or less the seat is sold rather than handed back
-to the tape -- a bounce that has already paid and then
-unpaid itself is telling us the washout is over, and the
-freed seat can wait for the next one.  The lock sits
-inside the trailing stop's width, so it only fires on a
-near-complete retrace, never on an ordinary pullback.
-After an exit the name cools down for
-4 bars if the trade won, 6 if it lost.  In a 72-bar
-scoring window, entries stop at bar 64 and everything is
-sold at bar 69, one bar earlier than before, so the book
-is flat before the final bars rather than riding them
-into settlement; longer replays resume trading after bar
-71.  A quiet tape that has sent fewer than 12 orders by
-bar 34 gets one small probe position so the trade count
-stays clear of the eight-trade guardrail.
+stale winner is banked instead of round-tripping.  Young
+seats keep the full tier target, because a fresh washout
+bounce needs room to run.  A breakeven lock guards the
+other round-trip: once a seat's peak gain has passed
++1.2%, if the gain falls back to +0.2% or less the seat
+is sold rather than handed back to the tape.  After an
+exit the name cools down for 4 bars if the trade won, 6
+if it lost.
+
+The endgame is deliberately early.  In a 72-bar scoring
+window, entries stop at bar 60 and everything is sold at
+bar 63: a seat opened with fewer than a dozen bars left
+rarely reaches its take-profit before settlement, yet it
+still pays the full round-trip in fees and impact, and a
+book ridden into the final bars is a coin flip on the
+last prints rather than a harvested washout.  Flattening
+nine bars before the end banks whatever the window gave
+and refuses the rest; longer replays resume trading after
+bar 71.  A quiet tape that has sent fewer than 12 orders
+by bar 34 gets one small probe position so the trade
+count stays clear of the eight-trade guardrail.
 
 The washout book has one blind spot: a slow bleed, where
 prices sag a fraction of a percent an hour and nothing
 ever falls hard enough to qualify, leaving the book in
 cash for dozens of bars.  An idle-cash anchor sleeve
-covers that tape.  Only when the core book is nearly
-empty -- at most 15% of equity invested after the core
-entries -- it buys up to two of the three lowest-volatility
-names (ranked by the standard deviation of their last
-24 hourly returns) on a mild dip at the same full seat
-size.  The dip is read on two horizons: down 1% over
-6 bars, or down 1.2% over 12 bars -- the half-day bleed
-that never shows up in any single 6-bar window -- with
-the newest bar no longer falling either way.  Anchor
-seats bank fast: take profit at +1.0%, stop at -1.8%,
-a 1.0% trail armed at +0.5%, and a 14-bar time stop,
-long enough for a calm name's slow rent to arrive.  The sleeve never competes with a
-washout seat for room; it only puts otherwise idle cash
-to work in the calm names while the book waits.
+covers that tape, and this version leans on it harder:
+from bar 6, while at most 20% of equity is invested after
+the core entries, it buys up to three of the three
+lowest-volatility names (ranked by the standard deviation
+of their last 24 hourly returns) on a mild dip at the same
+full seat size.  The dip is read on two horizons: down
+0.8% over 6 bars, or down 1.0% over 12 bars, with the
+newest bar no longer falling either way.  Anchor seats
+bank fast but not instantly: take profit at +1.2%, stop
+at -1.8%, a 1.2% trail armed at +0.5%, and a 16-bar time
+stop.  The sleeve never competes with a washout seat for
+room; it only puts otherwise idle cash to work in the
+calm names while the book waits, and deploying that cash
+from the first hours of the window matters more than
+squeezing the last bars of it.
 
 The bot reads only bars it has already received, uses no
 clock and no randomness, and talks NDJSON
@@ -81,9 +82,12 @@ import math
 import sys
 
 # How far a name must have fallen before it qualifies.
-DEEP_DROP_8 = -0.035
+# The shallow tier asks for a deeper dip than it used to:
+# a -2.5% slide that has merely paused is still mostly
+# noise, while -2.8% has usually flushed the weak hands.
+DEEP_DROP_8 = -0.034
 DEEP_DROP_24 = -0.050
-SHALLOW_DROP_6 = -0.025
+SHALLOW_DROP_6 = -0.028
 MIN_HISTORY = 8
 
 # Book construction, as fractions of equity.  The seat
@@ -93,12 +97,15 @@ SEAT_FRACTION = 0.247
 NAME_CAP = 0.247
 BOOK_CAP = 0.99
 SHALLOW_BOOK_LIMIT = 0.60
-MAX_HOLDINGS = 6
+MAX_HOLDINGS = 7
 MIN_BUY_DOLLARS = 10.0
 ORDER_CAP = 16
 
 # Swapping a stale holding for a fresh deep washout.
-SWAP_MIN_HOLDINGS = 4
+# Rotation may start with only three names held: waiting
+# for a fourth seat before recycling the stalest one
+# wastes bars a short window does not have.
+SWAP_MIN_HOLDINGS = 3
 SWAP_GAP = 0.02
 
 # Aged-position decaying take-profit: once a seat is
@@ -107,7 +114,7 @@ SWAP_GAP = 0.02
 # DECAY_FLOOR.  Banking a smaller, older win beats
 # watching it round-trip while the seat blocks a fresher
 # washout from taking its place in the book.
-DECAY_START = 16
+DECAY_START = 18
 DECAY_PER_BAR = 0.0004
 DECAY_FLOOR = 0.012
 
@@ -116,7 +123,7 @@ DECAY_FLOOR = 0.012
 # BREAKEVEN_FLOOR or less is sold.  The bounce paid,
 # then unpaid itself; banking the scratch and freeing
 # the seat beats riding the round-trip to the stop.
-BREAKEVEN_ARM = 0.015
+BREAKEVEN_ARM = 0.012
 BREAKEVEN_FLOOR = 0.002
 
 # Cooldown after an exit, split by outcome.
@@ -128,25 +135,29 @@ PROBE_EARLIEST_BAR = 34
 PROBE_ORDER_TARGET = 12
 PROBE_FRACTION = 0.06
 
-# Endgame handling inside a 72-bar window.  The book is
-# flattened at bar 69, three bars before the window ends,
-# instead of riding the last bars into settlement.
-NO_ENTRY_FROM = 64
+# Endgame handling inside a 72-bar window.  Entries stop
+# at bar 60 and the book is flattened at bar 63, nine
+# bars before the window ends: late seats pay full
+# round-trip costs for a fraction of the time to work,
+# and the final prints are not a strategy.  Harvest
+# early, then refuse the coin flip at the close.
+NO_ENTRY_FROM = 60
 WINDOW_LENGTH = 72
-LIQUIDATE_AT = 69
+LIQUIDATE_AT = 63
 
 # Idle-cash anchor sleeve: when the core washout book is
 # nearly empty, the calmest names may be bought on a mild
 # dip so slow-bleed tape does not leave the book in cash.
-# It only ever spends room the core book is not using.
-# The dip is dual-horizon: a 6-bar dip, or the slower
-# 12-bar bleed that no 6-bar window ever quite shows.
-ANCHOR_MAX_INVESTED = 0.15
-ANCHOR_DROP_6 = -0.010
-ANCHOR_DROP_12 = -0.012
+# It starts early (bar 6), may run while a fifth of the
+# book is invested, and may open three seats at once --
+# in a 72-bar window, cash deployed in hour six is worth
+# more than cash defended in hour sixty.
+ANCHOR_MAX_INVESTED = 0.20
+ANCHOR_DROP_6 = -0.008
+ANCHOR_DROP_12 = -0.010
 ANCHOR_NAMES = 3
-ANCHOR_MAX_NEW = 2
-ANCHOR_EARLIEST_BAR = 10
+ANCHOR_MAX_NEW = 3
+ANCHOR_EARLIEST_BAR = 6
 ANCHOR_VOL_BARS = 24
 
 # Per-tier exits.  The stop is a magnitude; the trail arms
@@ -159,9 +170,9 @@ TIER_EXITS = {
              "arm": 0.010, "hold": 21},
     # Anchor seats are calm-name rent, not a washout
     # bounce: bank a small gain quickly, but give the
-    # slow rent up to 14 bars to arrive before leaving.
-    "anchor": {"take": 0.010, "stop": 0.018, "trail": 0.010,
-               "arm": 0.005, "hold": 14},
+    # slow rent up to 16 bars to arrive before leaving.
+    "anchor": {"take": 0.012, "stop": 0.018, "trail": 0.012,
+               "arm": 0.005, "hold": 16},
 }
 
 
@@ -179,7 +190,6 @@ class WashoutBot:
         capital = hello.get("capital", {})
         self.quote_digits = int(capital.get("quote_scale", 6))
         self.warmup_bars = int(hello.get("warmup_bars", 0) or 0)
-
         self.history = {s: [] for s in self.symbols}
         self.held_qty = {s: 0 for s in self.symbols}
         self.paid = {s: 0 for s in self.symbols}
@@ -214,11 +224,9 @@ class WashoutBot:
         if len(log_rets) > 4:
             mean = sum(log_rets) / len(log_rets)
             sigma = math.sqrt(
-                sum((r - mean) ** 2 for r in log_rets)
-                / len(log_rets))
+                sum((r - mean) ** 2 for r in log_rets) / len(log_rets))
         else:
             sigma = 9.0
-
         return {
             "px": latest,
             "r1": ret(1),
@@ -296,30 +304,25 @@ class WashoutBot:
         seq = int(batch.get("seq", 0))
         self._ingest_bars(batch)
         self._ingest_account(batch)
-
         bar = seq - self.warmup_bars
         orders = []
         if bar < 0 or self.equity_dollars <= 0:
             return {"type": "reply", "seq": seq, "orders": orders}
-
         # Drop notes for names no longer held, allowing one
         # bar of grace in case a sell was rejected.
         for symbol in list(self.meta):
             if self.held_qty[symbol] <= 0 and self.meta[symbol]["bar"] < bar:
                 del self.meta[symbol]
-
         snaps = {}
         for symbol in self.symbols:
             snap = self.snapshot(symbol)
             if snap is not None:
                 snaps[symbol] = snap
-
         leaving = set()
         self._exits(bar, snaps, orders, leaving)
         self._liquidate(bar, snaps, orders, leaving)
         self._swap(bar, snaps, orders, leaving)
         self._entries(bar, snaps, orders, leaving)
-
         self.orders_sent += len(orders)
         return {"type": "reply", "seq": seq,
                 "orders": orders[:ORDER_CAP]}
@@ -391,10 +394,10 @@ class WashoutBot:
             if held >= DECAY_START:
                 take = max(DECAY_FLOOR,
                            take - DECAY_PER_BAR * (held - DECAY_START))
-            # Breakeven lock: the peak gain once passed
-            # the arm level, but the gain has retraced
-            # almost all the way back.  Sell the scratch
-            # instead of completing the round-trip.
+            # Breakeven lock: the peak gain once passed the
+            # arm level, but the gain has retraced almost
+            # all the way back.  Sell the scratch instead
+            # of completing the round-trip.
             breakeven_hit = (peak_gain > BREAKEVEN_ARM
                              and gain <= BREAKEVEN_FLOOR)
             if (gain < -rules["stop"]
@@ -408,7 +411,7 @@ class WashoutBot:
                 self.cooldown[symbol] = bar + rest
 
     def _liquidate(self, bar, snaps, orders, leaving):
-        # Three bars before a 72-bar window ends, sell the
+        # Nine bars before a 72-bar window ends, sell the
         # whole book instead of riding into final settlement.
         if bar != LIQUIDATE_AT:
             return
@@ -445,7 +448,8 @@ class WashoutBot:
     def _entries(self, bar, snaps, orders, leaving):
         # Order qualifiers by bounce -- the newest bar's
         # turn against the 6-bar slide -- deep tier first.
-        # Nothing fresh opens in a 72-bar window's endgame.
+        # Nothing fresh opens in a 72-bar window's endgame,
+        # which now starts at bar 60.
         in_endgame = NO_ENTRY_FROM <= bar < WINDOW_LENGTH
         queue = []
         for symbol in self.symbols:
@@ -466,7 +470,6 @@ class WashoutBot:
                 bounce += 1.0
             queue.append((bounce, symbol, tier))
         queue.sort(key=lambda item: (item[0], item[1]))
-
         spendable = self.cash_dollars * 0.995
         # Invested is measured before this bar's buys, so
         # shallow seats taken now cannot consume the room
@@ -477,7 +480,6 @@ class WashoutBot:
         open_count = len([s for s in self.holdings()
                           if s not in leaving])
         bought_now = set()
-
         for _bounce, symbol, tier in queue:
             if open_count >= MAX_HOLDINGS:
                 break
@@ -494,11 +496,9 @@ class WashoutBot:
                 headroom -= dollars
                 open_count += 1
                 self.note_entry(symbol, bar, snaps[symbol]["px"], tier)
-
         spendable, headroom, open_count = self._anchor(
             bar, snaps, orders, leaving, bought_now,
             spendable, headroom, open_count, invested)
-
         self._probe(bar, snaps, orders, leaving, bought_now,
                     spendable, headroom, open_count)
 
@@ -509,7 +509,9 @@ class WashoutBot:
         # the calmest names be bought on a mild dip.  This
         # covers slow-bleed tape where nothing washes out
         # hard enough to qualify and cash would otherwise
-        # sit idle for dozens of bars.
+        # sit idle for dozens of bars.  It starts at bar 6
+        # and may open three seats at once, because early
+        # deployment is where a short window is won.
         if bar < ANCHOR_EARLIEST_BAR:
             return spendable, headroom, open_count
         if NO_ENTRY_FROM <= bar < WINDOW_LENGTH:
@@ -520,7 +522,6 @@ class WashoutBot:
         if invested + bought_dollars > (
                 ANCHOR_MAX_INVESTED * self.equity_dollars):
             return spendable, headroom, open_count
-
         calm = sorted(snaps, key=lambda s: (snaps[s]["sigma"], s))
         calm = calm[:ANCHOR_NAMES]
         candidates = []
@@ -540,7 +541,6 @@ class WashoutBot:
             if dipped and snap["r1"] >= 0.0:
                 candidates.append((snap["r6"], symbol))
         candidates.sort()
-
         added = 0
         for _r6, symbol in candidates:
             if open_count >= MAX_HOLDINGS or added >= ANCHOR_MAX_NEW:
