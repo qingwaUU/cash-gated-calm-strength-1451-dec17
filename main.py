@@ -9,7 +9,9 @@ has something to work with.  Two depths qualify:
   shallow  6-bar return at most -2.5% and the newest bar
            is no longer falling
 
-Seats are sized at 24.5% of equity (the name cap is 25%).
+Seats are sized at 24.7% of equity (the name cap is 25%;
+the small buffer absorbs fill drift without leaving the
+last slice of every seat in cash).
 The book may be 99% invested, so four full seats coexist,
 but shallow entries pause once 60% is already invested --
 the remaining room is reserved for a deep washout.  At
@@ -31,6 +33,14 @@ stale winner is banked instead of round-tripping back to
 its entry while it waits for a target the tape has already
 shown it cannot reach.  Young seats keep the full tier
 target, because a fresh washout bounce needs room to run.
+A breakeven lock guards the other round-trip: once a
+seat's peak gain has passed +1.5%, if the gain falls back
+to +0.2% or less the seat is sold rather than handed back
+to the tape -- a bounce that has already paid and then
+unpaid itself is telling us the washout is over, and the
+freed seat can wait for the next one.  The lock sits
+inside the trailing stop's width, so it only fires on a
+near-complete retrace, never on an ordinary pullback.
 After an exit the name cools down for
 4 bars if the trade won, 6 if it lost.  In a 72-bar
 scoring window, entries stop at bar 64 and everything is
@@ -49,11 +59,14 @@ covers that tape.  Only when the core book is nearly
 empty -- at most 15% of equity invested after the core
 entries -- it buys up to two of the three lowest-volatility
 names (ranked by the standard deviation of their last
-24 hourly returns) on a mild dip, down 1% over 6 bars
-with the newest bar no longer falling, at the same full
-seat size.  Anchor seats bank fast: take profit at
-+1.0%, stop at -1.8%, a 1.0% trail armed at +0.5%, and
-a 10-bar time stop.  The sleeve never competes with a
+24 hourly returns) on a mild dip at the same full seat
+size.  The dip is read on two horizons: down 1% over
+6 bars, or down 1.2% over 12 bars -- the half-day bleed
+that never shows up in any single 6-bar window -- with
+the newest bar no longer falling either way.  Anchor
+seats bank fast: take profit at +1.0%, stop at -1.8%,
+a 1.0% trail armed at +0.5%, and a 14-bar time stop,
+long enough for a calm name's slow rent to arrive.  The sleeve never competes with a
 washout seat for room; it only puts otherwise idle cash
 to work in the calm names while the book waits.
 
@@ -73,9 +86,11 @@ DEEP_DROP_24 = -0.050
 SHALLOW_DROP_6 = -0.025
 MIN_HISTORY = 8
 
-# Book construction, as fractions of equity.
-SEAT_FRACTION = 0.245
-NAME_CAP = 0.245
+# Book construction, as fractions of equity.  The seat
+# sits just under the 25% name cap: a 0.3% buffer for
+# fill drift, no more cash left idle than that requires.
+SEAT_FRACTION = 0.247
+NAME_CAP = 0.247
 BOOK_CAP = 0.99
 SHALLOW_BOOK_LIMIT = 0.60
 MAX_HOLDINGS = 6
@@ -95,6 +110,14 @@ SWAP_GAP = 0.02
 DECAY_START = 16
 DECAY_PER_BAR = 0.0004
 DECAY_FLOOR = 0.012
+
+# Breakeven lock: a seat whose peak gain passed
+# BREAKEVEN_ARM and whose gain has since retraced to
+# BREAKEVEN_FLOOR or less is sold.  The bounce paid,
+# then unpaid itself; banking the scratch and freeing
+# the seat beats riding the round-trip to the stop.
+BREAKEVEN_ARM = 0.015
+BREAKEVEN_FLOOR = 0.002
 
 # Cooldown after an exit, split by outcome.
 COOLDOWN_WIN = 4
@@ -116,8 +139,11 @@ LIQUIDATE_AT = 69
 # nearly empty, the calmest names may be bought on a mild
 # dip so slow-bleed tape does not leave the book in cash.
 # It only ever spends room the core book is not using.
+# The dip is dual-horizon: a 6-bar dip, or the slower
+# 12-bar bleed that no 6-bar window ever quite shows.
 ANCHOR_MAX_INVESTED = 0.15
 ANCHOR_DROP_6 = -0.010
+ANCHOR_DROP_12 = -0.012
 ANCHOR_NAMES = 3
 ANCHOR_MAX_NEW = 2
 ANCHOR_EARLIEST_BAR = 10
@@ -132,9 +158,10 @@ TIER_EXITS = {
     "shal": {"take": 0.018, "stop": 0.030, "trail": 0.018,
              "arm": 0.010, "hold": 21},
     # Anchor seats are calm-name rent, not a washout
-    # bounce: bank a small gain quickly and leave.
+    # bounce: bank a small gain quickly, but give the
+    # slow rent up to 14 bars to arrive before leaving.
     "anchor": {"take": 0.010, "stop": 0.018, "trail": 0.010,
-               "arm": 0.005, "hold": 10},
+               "arm": 0.005, "hold": 14},
 }
 
 
@@ -197,6 +224,7 @@ class WashoutBot:
             "r1": ret(1),
             "r6": ret(6),
             "r8": ret(8),
+            "r12": ret(12),
             "r24": ret(24),
             "dd8": off_high(8),
             "dd24": off_high(24),
@@ -363,9 +391,16 @@ class WashoutBot:
             if held >= DECAY_START:
                 take = max(DECAY_FLOOR,
                            take - DECAY_PER_BAR * (held - DECAY_START))
+            # Breakeven lock: the peak gain once passed
+            # the arm level, but the gain has retraced
+            # almost all the way back.  Sell the scratch
+            # instead of completing the round-trip.
+            breakeven_hit = (peak_gain > BREAKEVEN_ARM
+                             and gain <= BREAKEVEN_FLOOR)
             if (gain < -rules["stop"]
                     or gain > take
                     or trail_hit
+                    or breakeven_hit
                     or held >= rules["hold"]):
                 self.add_sell(orders, symbol)
                 leaving.add(symbol)
@@ -497,8 +532,12 @@ class WashoutBot:
                 continue
             snap = snaps[symbol]
             # A mild dip that has stopped falling: rent
-            # the calm name, do not catch a slide.
-            if snap["r6"] <= ANCHOR_DROP_6 and snap["r1"] >= 0.0:
+            # the calm name, do not catch a slide.  The
+            # dip may be the fast 6-bar kind or the slow
+            # 12-bar bleed; either horizon qualifies.
+            dipped = (snap["r6"] <= ANCHOR_DROP_6
+                      or snap["r12"] <= ANCHOR_DROP_12)
+            if dipped and snap["r1"] >= 0.0:
                 candidates.append((snap["r6"], symbol))
         candidates.sort()
 

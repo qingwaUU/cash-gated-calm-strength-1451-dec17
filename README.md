@@ -17,7 +17,12 @@ stale winners are banked instead of round-tripping (see Exits). The
 fourth entry covers the washout book's blind spot — slow-bleed tape
 where nothing falls hard enough to qualify and cash sits idle — with
 an idle-cash anchor sleeve in the calmest names (see Anchor sleeve),
-and flattens the endgame book one bar earlier.
+and flattens the endgame book one bar earlier. The fifth entry
+widens that sleeve to a dual-horizon dip (6-bar or the slower 12-bar
+bleed), adds a breakeven lock so a bounce that paid and then unpaid
+itself is sold instead of round-tripped, gives anchor seats 14 bars
+to collect their rent, and sizes seats at 24.7% of equity, just
+under the 25% name cap.
 
 ## Strategy
 
@@ -25,7 +30,8 @@ and flattens the endgame book one bar earlier.
   Shallow: down 2.5% over 6 bars with the latest bar no longer falling.
   Candidates are ranked by bounce (the last bar's turn-up against the
   6-bar slide), deep names first.
-- **Sizing.** Each seat is 24.5% of equity, just under the 25% name cap.
+- **Sizing.** Each seat is 24.7% of equity, just under the 25% name cap
+  (a 0.3% buffer for fill drift).
   The book may reach 99% invested so four full seats fit together;
   shallow entries stop once 60% of equity is invested, reserving room
   for a deep washout that arrives later. At most 6 names are held.
@@ -40,15 +46,19 @@ and flattens the endgame book one bar earlier.
   position's life it eases by 4 basis points per extra bar, floored at
   +1.2%, banking stale winners that would otherwise round-trip while
   waiting for a target the tape cannot reach. Young seats keep the
-  full tier target so a fresh bounce has room to run. A name rests 4
-  bars after a winning exit, 6 after a losing one.
+  full tier target so a fresh bounce has room to run. A breakeven
+  lock guards the other round-trip: once a seat's peak gain has
+  passed +1.5%, a fall back to +0.2% or less sells the seat rather
+  than handing the bounce back to the tape. A name rests 4 bars
+  after a winning exit, 6 after a losing one.
 - **Anchor sleeve.** Only when the core book is nearly empty (at most
   15% of equity invested after the core entries) may the sleeve buy
   up to two of the three lowest-volatility names — ranked by the
-  standard deviation of their last 24 hourly returns — on a mild dip
-  (down 1% over 6 bars, latest bar no longer falling), at the same
-  full seat size. Anchor seats bank fast: take profit at +1.0%, stop
-  at -1.8%, trail 1.0% armed at +0.5%, time out after 10 bars. The
+  standard deviation of their last 24 hourly returns — on a mild
+  dual-horizon dip (down 1% over 6 bars, or down 1.2% over 12 bars,
+  latest bar no longer falling), at the same full seat size. Anchor
+  seats bank fast: take profit at +1.0%, stop at -1.8%, trail 1.0%
+  armed at +0.5%, time out after 14 bars. The
   sleeve never competes with a washout seat for room; it only puts
   otherwise idle cash to work while the book waits for a washout.
 - **Endgame.** Inside a 72-bar window nothing new opens from bar 64 and
